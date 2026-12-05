@@ -1,5 +1,4 @@
 {
-  "version": 2,
   "framework": "vite",
   "buildCommand": "npm run build:vercel",
   "installCommand": "npm install --legacy-peer-deps",
@@ -7,11 +6,5 @@
   "rewrites": [
     { "source": "/api/(.*)", "destination": "/api" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
-  ],
-  "functions": {
-    "api/index.ts": {
-      "maxDuration": 30,
-      "memory": 1024
-    }
-  }
+  ]
 }

@@ -46,6 +46,6 @@
     "@types/react-dom": "^19.2.3"
   },
   "engines": {
-    "node": "26.x"
+    "node": "22.x"
   }
 }
