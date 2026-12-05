@@ -1,8 +1,4 @@
 // @ts-nocheck
-import { Hono } from "hono";
-import { handle } from "hono/vercel";
-import { cors } from "hono/cors";
-import { getCookie, setCookie, deleteCookie } from "hono/cookie";
 import { neon } from "@neondatabase/serverless";
 import bcrypt from "bcryptjs";
 import { SignJWT, jwtVerify } from "jose";
@@ -12,15 +8,17 @@ export const config = {
   maxDuration: 30,
 };
 
-const app = new Hono().basePath("/api");
-
-app.use(
-  "*",
-  cors({
-    origin: (origin) => origin || "*",
-    credentials: true,
-  }),
-);
+function json(data, status = 200, headers = {}) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Credentials": "true",
+      ...headers,
+    },
+  });
+}
 
 function getDb() {
   const url = process.env.DATABASE_URL;
@@ -29,8 +27,25 @@ function getDb() {
 }
 
 function getSecret() {
-  const s = process.env.APP_SECRET || "dev-secret-change-me";
-  return new TextEncoder().encode(s);
+  return new TextEncoder().encode(process.env.APP_SECRET || "dev-secret-change-me");
+}
+
+function parseCookies(req) {
+  const header = req.headers.get("cookie") || "";
+  const out = {};
+  header.split(";").forEach((part) => {
+    const [k, ...rest] = part.trim().split("=");
+    if (k) out[k] = decodeURIComponent(rest.join("=") || "");
+  });
+  return out;
+}
+
+function sessionCookie(token) {
+  return `coffre_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`;
+}
+
+function clearSessionCookie() {
+  return `coffre_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 }
 
 async function ensureSchema(sql) {
@@ -64,8 +79,9 @@ async function signToken(userId, email) {
     .sign(getSecret());
 }
 
-async function getUserId(c) {
-  const token = getCookie(c, "coffre_session");
+async function getUserId(req) {
+  const cookies = parseCookies(req);
+  const token = cookies.coffre_session;
   if (!token) return null;
   try {
     const { payload } = await jwtVerify(token, getSecret());
@@ -76,169 +92,161 @@ async function getUserId(c) {
   }
 }
 
-app.get("/health", async (c) => {
-  try {
-    const sql = getDb();
-    await ensureSchema(sql);
-    const rows = await sql`SELECT 1 as ok`;
-    return c.json({ ok: true, db: rows[0]?.ok === 1, ts: Date.now() });
-  } catch (e) {
-    return c.json({ ok: false, error: e?.message || String(e) }, 500);
-  }
-});
+function pathOf(req) {
+  const u = new URL(req.url);
+  // /api/health or /api/index/health depending on routing
+  let p = u.pathname;
+  if (p.startsWith("/api/index")) p = p.slice("/api/index".length) || "/";
+  else if (p.startsWith("/api")) p = p.slice("/api".length) || "/";
+  return p;
+}
 
-app.post("/auth/register", async (c) => {
-  try {
-    const body = await c.req.json();
-    const email = String(body.email || "").trim().toLowerCase();
-    const password = String(body.password || "");
-    const name = body.name ? String(body.name).trim() : null;
-    if (!email || !password || password.length < 6) {
-      return c.json({ error: "Email et mot de passe (min 6) requis" }, 400);
-    }
-    const sql = getDb();
-    await ensureSchema(sql);
-    const hash = await bcrypt.hash(password, 10);
-    const rows = await sql`
-      INSERT INTO users (email, password_hash, name)
-      VALUES (${email}, ${hash}, ${name})
-      RETURNING id, email, name
-    `;
-    const user = rows[0];
-    const token = await signToken(user.id, user.email);
-    setCookie(c, "coffre_session", token, {
-      httpOnly: true,
-      secure: true,
-      sameSite: "Lax",
-      path: "/",
-      maxAge: 60 * 60 * 24 * 30,
+async function handler(req) {
+  if (req.method === "OPTIONS") {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Access-Control-Allow-Credentials": "true",
+      },
     });
-    return c.json({ user });
-  } catch (e) {
-    const msg = e?.message || String(e);
-    if (msg.includes("unique") || msg.includes("duplicate")) {
-      return c.json({ error: "Cet email est déjà utilisé" }, 409);
+  }
+
+  const path = pathOf(req);
+  const method = req.method;
+
+  try {
+    if (method === "GET" && path === "/health") {
+      const sql = getDb();
+      await ensureSchema(sql);
+      const rows = await sql`SELECT 1 as ok`;
+      return json({ ok: true, db: rows[0]?.ok === 1, ts: Date.now() });
     }
-    return c.json({ error: msg }, 500);
-  }
-});
 
-app.post("/auth/login", async (c) => {
-  try {
-    const body = await c.req.json();
-    const email = String(body.email || "").trim().toLowerCase();
-    const password = String(body.password || "");
-    if (!email || !password) return c.json({ error: "Email et mot de passe requis" }, 400);
-    const sql = getDb();
-    await ensureSchema(sql);
-    const rows = await sql`SELECT id, email, name, password_hash FROM users WHERE email = ${email} LIMIT 1`;
-    const user = rows[0];
-    if (!user) return c.json({ error: "Identifiants invalides" }, 401);
-    const ok = await bcrypt.compare(password, user.password_hash);
-    if (!ok) return c.json({ error: "Identifiants invalides" }, 401);
-    await sql`UPDATE users SET last_sign_in_at = NOW() WHERE id = ${user.id}`;
-    const token = await signToken(user.id, user.email);
-    setCookie(c, "coffre_session", token, {
-      httpOnly: true,
-      secure: true,
-      sameSite: "Lax",
-      path: "/",
-      maxAge: 60 * 60 * 24 * 30,
-    });
-    return c.json({ user: { id: user.id, email: user.email, name: user.name } });
+    if (method === "POST" && path === "/auth/register") {
+      const body = await req.json();
+      const email = String(body.email || "").trim().toLowerCase();
+      const password = String(body.password || "");
+      const name = body.name ? String(body.name).trim() : null;
+      if (!email || !password || password.length < 6) {
+        return json({ error: "Email et mot de passe (min 6) requis" }, 400);
+      }
+      const sql = getDb();
+      await ensureSchema(sql);
+      const hash = await bcrypt.hash(password, 10);
+      try {
+        const rows = await sql`
+          INSERT INTO users (email, password_hash, name)
+          VALUES (${email}, ${hash}, ${name})
+          RETURNING id, email, name
+        `;
+        const user = rows[0];
+        const token = await signToken(user.id, user.email);
+        return json({ user }, 200, { "Set-Cookie": sessionCookie(token) });
+      } catch (e) {
+        const msg = e?.message || String(e);
+        if (msg.includes("unique") || msg.includes("duplicate")) {
+          return json({ error: "Cet email est déjà utilisé" }, 409);
+        }
+        throw e;
+      }
+    }
+
+    if (method === "POST" && path === "/auth/login") {
+      const body = await req.json();
+      const email = String(body.email || "").trim().toLowerCase();
+      const password = String(body.password || "");
+      if (!email || !password) return json({ error: "Email et mot de passe requis" }, 400);
+      const sql = getDb();
+      await ensureSchema(sql);
+      const rows = await sql`SELECT id, email, name, password_hash FROM users WHERE email = ${email} LIMIT 1`;
+      const user = rows[0];
+      if (!user) return json({ error: "Identifiants invalides" }, 401);
+      const ok = await bcrypt.compare(password, user.password_hash);
+      if (!ok) return json({ error: "Identifiants invalides" }, 401);
+      await sql`UPDATE users SET last_sign_in_at = NOW() WHERE id = ${user.id}`;
+      const token = await signToken(user.id, user.email);
+      return json(
+        { user: { id: user.id, email: user.email, name: user.name } },
+        200,
+        { "Set-Cookie": sessionCookie(token) },
+      );
+    }
+
+    if (method === "POST" && path === "/auth/logout") {
+      return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookie() });
+    }
+
+    if (method === "GET" && path === "/auth/me") {
+      const userId = await getUserId(req);
+      if (!userId) return json({ user: null });
+      const sql = getDb();
+      const rows = await sql`SELECT id, email, name FROM users WHERE id = ${userId} LIMIT 1`;
+      return json({ user: rows[0] || null });
+    }
+
+    if (method === "GET" && path === "/notes") {
+      const userId = await getUserId(req);
+      if (!userId) return json({ error: "Non authentifié" }, 401);
+      const sql = getDb();
+      await ensureSchema(sql);
+      const rows = await sql`
+        SELECT id, title, content, created_at, updated_at
+        FROM notes WHERE owner_id = ${userId}
+        ORDER BY updated_at DESC
+      `;
+      return json({ notes: rows });
+    }
+
+    if (method === "POST" && path === "/notes") {
+      const userId = await getUserId(req);
+      if (!userId) return json({ error: "Non authentifié" }, 401);
+      const body = await req.json().catch(() => ({}));
+      const title = String(body.title || "Sans titre").slice(0, 512);
+      const content = String(body.content || "");
+      const sql = getDb();
+      await ensureSchema(sql);
+      const rows = await sql`
+        INSERT INTO notes (owner_id, title, content)
+        VALUES (${userId}, ${title}, ${content})
+        RETURNING id, title, content, created_at, updated_at
+      `;
+      return json({ note: rows[0] });
+    }
+
+    const noteMatch = path.match(/^\/notes\/(\d+)$/);
+    if (noteMatch) {
+      const id = Number(noteMatch[1]);
+      const userId = await getUserId(req);
+      if (!userId) return json({ error: "Non authentifié" }, 401);
+      const sql = getDb();
+
+      if (method === "PUT") {
+        const body = await req.json();
+        const title = String(body.title || "Sans titre").slice(0, 512);
+        const content = String(body.content || "");
+        const rows = await sql`
+          UPDATE notes SET title = ${title}, content = ${content}, updated_at = NOW()
+          WHERE id = ${id} AND owner_id = ${userId}
+          RETURNING id, title, content, created_at, updated_at
+        `;
+        if (!rows[0]) return json({ error: "Note introuvable" }, 404);
+        return json({ note: rows[0] });
+      }
+
+      if (method === "DELETE") {
+        await sql`DELETE FROM notes WHERE id = ${id} AND owner_id = ${userId}`;
+        return json({ ok: true });
+      }
+    }
+
+    return json({ error: "Not Found", path, method }, 404);
   } catch (e) {
-    return c.json({ error: e?.message || String(e) }, 500);
+    return json({ error: e?.message || String(e) }, 500);
   }
-});
+}
 
-app.post("/auth/logout", async (c) => {
-  deleteCookie(c, "coffre_session", { path: "/" });
-  return c.json({ ok: true });
-});
-
-app.get("/auth/me", async (c) => {
-  try {
-    const userId = await getUserId(c);
-    if (!userId) return c.json({ user: null });
-    const sql = getDb();
-    const rows = await sql`SELECT id, email, name FROM users WHERE id = ${userId} LIMIT 1`;
-    return c.json({ user: rows[0] || null });
-  } catch (e) {
-    return c.json({ error: e?.message || String(e) }, 500);
-  }
-});
-
-app.get("/notes", async (c) => {
-  try {
-    const userId = await getUserId(c);
-    if (!userId) return c.json({ error: "Non authentifié" }, 401);
-    const sql = getDb();
-    await ensureSchema(sql);
-    const rows = await sql`
-      SELECT id, title, content, created_at, updated_at
-      FROM notes WHERE owner_id = ${userId}
-      ORDER BY updated_at DESC
-    `;
-    return c.json({ notes: rows });
-  } catch (e) {
-    return c.json({ error: e?.message || String(e) }, 500);
-  }
-});
-
-app.post("/notes", async (c) => {
-  try {
-    const userId = await getUserId(c);
-    if (!userId) return c.json({ error: "Non authentifié" }, 401);
-    const body = await c.req.json().catch(() => ({}));
-    const title = String(body.title || "Sans titre").slice(0, 512);
-    const content = String(body.content || "");
-    const sql = getDb();
-    await ensureSchema(sql);
-    const rows = await sql`
-      INSERT INTO notes (owner_id, title, content)
-      VALUES (${userId}, ${title}, ${content})
-      RETURNING id, title, content, created_at, updated_at
-    `;
-    return c.json({ note: rows[0] });
-  } catch (e) {
-    return c.json({ error: e?.message || String(e) }, 500);
-  }
-});
-
-app.put("/notes/:id", async (c) => {
-  try {
-    const userId = await getUserId(c);
-    if (!userId) return c.json({ error: "Non authentifié" }, 401);
-    const id = Number(c.req.param("id"));
-    const body = await c.req.json();
-    const title = String(body.title || "Sans titre").slice(0, 512);
-    const content = String(body.content || "");
-    const sql = getDb();
-    const rows = await sql`
-      UPDATE notes SET title = ${title}, content = ${content}, updated_at = NOW()
-      WHERE id = ${id} AND owner_id = ${userId}
-      RETURNING id, title, content, created_at, updated_at
-    `;
-    if (!rows[0]) return c.json({ error: "Note introuvable" }, 404);
-    return c.json({ note: rows[0] });
-  } catch (e) {
-    return c.json({ error: e?.message || String(e) }, 500);
-  }
-});
-
-app.delete("/notes/:id", async (c) => {
-  try {
-    const userId = await getUserId(c);
-    if (!userId) return c.json({ error: "Non authentifié" }, 401);
-    const id = Number(c.req.param("id"));
-    const sql = getDb();
-    await sql`DELETE FROM notes WHERE id = ${id} AND owner_id = ${userId}`;
-    return c.json({ ok: true });
-  } catch (e) {
-    return c.json({ error: e?.message || String(e) }, 500);
-  }
-});
-
-app.all("*", (c) => c.json({ error: "Not Found" }, 404));
-
-export default handle(app);
+export default handler;
+export { handler as GET, handler as POST, handler as PUT, handler as DELETE, handler as OPTIONS };
