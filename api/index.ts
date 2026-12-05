@@ -3,19 +3,15 @@ import { neon } from "@neondatabase/serverless";
 import bcrypt from "bcryptjs";
 import { SignJWT, jwtVerify } from "jose";
 
-export const config = {
-  runtime: "nodejs",
-  maxDuration: 30,
-};
+export const runtime = "nodejs";
+export const maxDuration = 30;
 
-function json(data, status = 200, headers = {}) {
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       "Content-Type": "application/json",
-      "Access-Control-Allow-Origin": "*",
-      "Access-Control-Allow-Credentials": "true",
-      ...headers,
+      ...extraHeaders,
     },
   });
 }
@@ -33,10 +29,10 @@ function getSecret() {
 function parseCookies(req) {
   const header = req.headers.get("cookie") || "";
   const out = {};
-  header.split(";").forEach((part) => {
+  for (const part of header.split(";")) {
     const [k, ...rest] = part.trim().split("=");
     if (k) out[k] = decodeURIComponent(rest.join("=") || "");
-  });
+  }
   return out;
 }
 
@@ -49,26 +45,22 @@ function clearSessionCookie() {
 }
 
 async function ensureSchema(sql) {
-  await sql`
-    CREATE TABLE IF NOT EXISTS users (
-      id SERIAL PRIMARY KEY,
-      email VARCHAR(320) NOT NULL UNIQUE,
-      password_hash TEXT NOT NULL,
-      name VARCHAR(255),
-      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-      last_sign_in_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
-    )
-  `;
-  await sql`
-    CREATE TABLE IF NOT EXISTS notes (
-      id SERIAL PRIMARY KEY,
-      owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      title VARCHAR(512) NOT NULL DEFAULT 'Sans titre',
-      content TEXT NOT NULL DEFAULT '',
-      created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
-      updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
-    )
-  `;
+  await sql`CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    email VARCHAR(320) NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    name VARCHAR(255),
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+    last_sign_in_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+  )`;
+  await sql`CREATE TABLE IF NOT EXISTS notes (
+    id SERIAL PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title VARCHAR(512) NOT NULL DEFAULT 'Sans titre',
+    content TEXT NOT NULL DEFAULT '',
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+    updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+  )`;
 }
 
 async function signToken(userId, email) {
@@ -80,8 +72,7 @@ async function signToken(userId, email) {
 }
 
 async function getUserId(req) {
-  const cookies = parseCookies(req);
-  const token = cookies.coffre_session;
+  const token = parseCookies(req).coffre_session;
   if (!token) return null;
   try {
     const { payload } = await jwtVerify(token, getSecret());
@@ -93,32 +84,30 @@ async function getUserId(req) {
 }
 
 function pathOf(req) {
-  const u = new URL(req.url);
-  // /api/health or /api/index/health depending on routing
-  let p = u.pathname;
+  let p = new URL(req.url).pathname;
   if (p.startsWith("/api/index")) p = p.slice("/api/index".length) || "/";
   else if (p.startsWith("/api")) p = p.slice("/api".length) || "/";
   return p;
 }
 
-async function handler(req) {
-  if (req.method === "OPTIONS") {
-    return new Response(null, {
-      status: 204,
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
-        "Access-Control-Allow-Headers": "Content-Type",
-        "Access-Control-Allow-Credentials": "true",
-      },
-    });
-  }
-
-  const path = pathOf(req);
-  const method = req.method;
-
+async function handle(req) {
   try {
-    if (method === "GET" && path === "/health") {
+    const path = pathOf(req);
+    const method = req.method;
+
+    if (method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+          "Access-Control-Allow-Headers": "Content-Type",
+          "Access-Control-Allow-Credentials": "true",
+        },
+      });
+    }
+
+    if (method === "GET" && (path === "/health" || path === "/")) {
       const sql = getDb();
       await ensureSchema(sql);
       const rows = await sql`SELECT 1 as ok`;
@@ -222,7 +211,6 @@ async function handler(req) {
       const userId = await getUserId(req);
       if (!userId) return json({ error: "Non authentifié" }, 401);
       const sql = getDb();
-
       if (method === "PUT") {
         const body = await req.json();
         const title = String(body.title || "Sans titre").slice(0, 512);
@@ -235,7 +223,6 @@ async function handler(req) {
         if (!rows[0]) return json({ error: "Note introuvable" }, 404);
         return json({ note: rows[0] });
       }
-
       if (method === "DELETE") {
         await sql`DELETE FROM notes WHERE id = ${id} AND owner_id = ${userId}`;
         return json({ ok: true });
@@ -244,9 +231,23 @@ async function handler(req) {
 
     return json({ error: "Not Found", path, method }, 404);
   } catch (e) {
+    console.error(e);
     return json({ error: e?.message || String(e) }, 500);
   }
 }
 
-export default handler;
-export { handler as GET, handler as POST, handler as PUT, handler as DELETE, handler as OPTIONS };
+export async function GET(request) {
+  return handle(request);
+}
+export async function POST(request) {
+  return handle(request);
+}
+export async function PUT(request) {
+  return handle(request);
+}
+export async function DELETE(request) {
+  return handle(request);
+}
+export async function OPTIONS(request) {
+  return handle(request);
+}
