@@ -3,23 +3,55 @@
 @tailwind utilities;
 
 :root {
-  --background: 240 10% 4%;
-  --foreground: 0 0% 98%;
-  --card: 240 10% 6%;
-  --card-foreground: 0 0% 98%;
-  --primary: 263 70% 50%;
+  --background: 0 0% 12%;
+  --foreground: 0 0% 87%;
+  --card: 0 0% 15%;
+  --card-foreground: 0 0% 87%;
+  --primary: 263 70% 55%;
   --primary-foreground: 0 0% 100%;
-  --muted: 240 5% 20%;
-  --muted-foreground: 240 5% 65%;
-  --border: 240 5% 20%;
-  --input: 240 5% 20%;
-  --ring: 263 70% 50%;
+  --muted: 0 0% 20%;
+  --muted-foreground: 0 0% 55%;
+  --border: 0 0% 18%;
+  --input: 0 0% 18%;
+  --ring: 263 70% 55%;
   --destructive: 0 70% 50%;
 }
 
-body {
-  background: hsl(var(--background));
-  color: hsl(var(--foreground));
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
   margin: 0;
-  font-family: system-ui, -apple-system, sans-serif;
+}
+
+body {
+  background: #1e1e1e;
+  color: #dcddde;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* scrollbar Obsidian-like */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+/* selection */
+::selection {
+  background: rgba(167, 139, 250, 0.35);
 }
