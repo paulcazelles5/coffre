@@ -9,10 +9,7 @@ export const maxDuration = 30;
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: {
-      "Content-Type": "application/json",
-      ...extraHeaders,
-    },
+    headers: { "Content-Type": "application/json", ...extraHeaders },
   });
 }
 
@@ -39,7 +36,6 @@ function parseCookies(req) {
 function sessionCookie(token) {
   return `coffre_session=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${60 * 60 * 24 * 30}`;
 }
-
 function clearSessionCookie() {
   return `coffre_session=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 }
@@ -53,14 +49,26 @@ async function ensureSchema(sql) {
     created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
     last_sign_in_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
   )`;
+  await sql`CREATE TABLE IF NOT EXISTS folders (
+    id SERIAL PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
+  )`;
   await sql`CREATE TABLE IF NOT EXISTS notes (
     id SERIAL PRIMARY KEY,
     owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
     title VARCHAR(512) NOT NULL DEFAULT 'Sans titre',
     content TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
     updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
   )`;
+  // migrate folder_id if table existed without it
+  try {
+    await sql`ALTER TABLE notes ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL`;
+  } catch {}
 }
 
 async function signToken(userId, email) {
@@ -176,13 +184,76 @@ async function handle(req) {
       return json({ user: rows[0] || null });
     }
 
+    // FOLDERS
+    if (method === "GET" && path === "/folders") {
+      const userId = await getUserId(req);
+      if (!userId) return json({ error: "Non authentifié" }, 401);
+      const sql = getDb();
+      await ensureSchema(sql);
+      const rows = await sql`
+        SELECT id, parent_id, name, created_at FROM folders
+        WHERE owner_id = ${userId} ORDER BY name ASC
+      `;
+      return json({ folders: rows });
+    }
+
+    if (method === "POST" && path === "/folders") {
+      const userId = await getUserId(req);
+      if (!userId) return json({ error: "Non authentifié" }, 401);
+      const body = await req.json();
+      const name = String(body.name || "Nouveau dossier").slice(0, 255);
+      const parentId = body.parent_id != null ? Number(body.parent_id) : null;
+      const sql = getDb();
+      await ensureSchema(sql);
+      const rows = await sql`
+        INSERT INTO folders (owner_id, parent_id, name)
+        VALUES (${userId}, ${parentId}, ${name})
+        RETURNING id, parent_id, name, created_at
+      `;
+      return json({ folder: rows[0] });
+    }
+
+    const folderMatch = path.match(/^\/folders\/(\d+)$/);
+    if (folderMatch) {
+      const id = Number(folderMatch[1]);
+      const userId = await getUserId(req);
+      if (!userId) return json({ error: "Non authentifié" }, 401);
+      const sql = getDb();
+      if (method === "PUT") {
+        const body = await req.json();
+        const name = String(body.name || "Dossier").slice(0, 255);
+        const parentId = body.parent_id !== undefined ? (body.parent_id == null ? null : Number(body.parent_id)) : undefined;
+        let rows;
+        if (parentId !== undefined) {
+          rows = await sql`
+            UPDATE folders SET name = ${name}, parent_id = ${parentId}
+            WHERE id = ${id} AND owner_id = ${userId}
+            RETURNING id, parent_id, name, created_at
+          `;
+        } else {
+          rows = await sql`
+            UPDATE folders SET name = ${name}
+            WHERE id = ${id} AND owner_id = ${userId}
+            RETURNING id, parent_id, name, created_at
+          `;
+        }
+        if (!rows[0]) return json({ error: "Dossier introuvable" }, 404);
+        return json({ folder: rows[0] });
+      }
+      if (method === "DELETE") {
+        await sql`DELETE FROM folders WHERE id = ${id} AND owner_id = ${userId}`;
+        return json({ ok: true });
+      }
+    }
+
+    // NOTES
     if (method === "GET" && path === "/notes") {
       const userId = await getUserId(req);
       if (!userId) return json({ error: "Non authentifié" }, 401);
       const sql = getDb();
       await ensureSchema(sql);
       const rows = await sql`
-        SELECT id, title, content, created_at, updated_at
+        SELECT id, folder_id, title, content, created_at, updated_at
         FROM notes WHERE owner_id = ${userId}
         ORDER BY updated_at DESC
       `;
@@ -195,12 +266,13 @@ async function handle(req) {
       const body = await req.json().catch(() => ({}));
       const title = String(body.title || "Sans titre").slice(0, 512);
       const content = String(body.content || "");
+      const folderId = body.folder_id != null ? Number(body.folder_id) : null;
       const sql = getDb();
       await ensureSchema(sql);
       const rows = await sql`
-        INSERT INTO notes (owner_id, title, content)
-        VALUES (${userId}, ${title}, ${content})
-        RETURNING id, title, content, created_at, updated_at
+        INSERT INTO notes (owner_id, folder_id, title, content)
+        VALUES (${userId}, ${folderId}, ${title}, ${content})
+        RETURNING id, folder_id, title, content, created_at, updated_at
       `;
       return json({ note: rows[0] });
     }
@@ -214,12 +286,27 @@ async function handle(req) {
       if (method === "PUT") {
         const body = await req.json();
         const title = String(body.title || "Sans titre").slice(0, 512);
-        const content = String(body.content || "");
-        const rows = await sql`
-          UPDATE notes SET title = ${title}, content = ${content}, updated_at = NOW()
-          WHERE id = ${id} AND owner_id = ${userId}
-          RETURNING id, title, content, created_at, updated_at
-        `;
+        const content = String(body.content ?? "");
+        const folderId =
+          body.folder_id !== undefined
+            ? body.folder_id == null
+              ? null
+              : Number(body.folder_id)
+            : undefined;
+        let rows;
+        if (folderId !== undefined) {
+          rows = await sql`
+            UPDATE notes SET title = ${title}, content = ${content}, folder_id = ${folderId}, updated_at = NOW()
+            WHERE id = ${id} AND owner_id = ${userId}
+            RETURNING id, folder_id, title, content, created_at, updated_at
+          `;
+        } else {
+          rows = await sql`
+            UPDATE notes SET title = ${title}, content = ${content}, updated_at = NOW()
+            WHERE id = ${id} AND owner_id = ${userId}
+            RETURNING id, folder_id, title, content, created_at, updated_at
+          `;
+        }
         if (!rows[0]) return json({ error: "Note introuvable" }, 404);
         return json({ note: rows[0] });
       }
