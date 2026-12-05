@@ -2,6 +2,7 @@
 import { neon } from "@neondatabase/serverless";
 import bcrypt from "bcryptjs";
 import { SignJWT, jwtVerify } from "jose";
+import { randomBytes } from "crypto";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -9,7 +10,14 @@ export const maxDuration = 30;
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { "Content-Type": "application/json", ...extraHeaders },
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key",
+      "Access-Control-Allow-Credentials": "true",
+      ...extraHeaders,
+    },
   });
 }
 
@@ -65,7 +73,15 @@ async function ensureSchema(sql) {
     created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
     updated_at TIMESTAMPTZ DEFAULT NOW() NOT NULL
   )`;
-  // migrate folder_id if table existed without it
+  await sql`CREATE TABLE IF NOT EXISTS api_keys (
+    id SERIAL PRIMARY KEY,
+    owner_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name VARCHAR(255) NOT NULL DEFAULT 'Clé API',
+    key_prefix VARCHAR(16) NOT NULL,
+    key_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ DEFAULT NOW() NOT NULL,
+    last_used_at TIMESTAMPTZ
+  )`;
   try {
     await sql`ALTER TABLE notes ADD COLUMN IF NOT EXISTS folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL`;
   } catch {}
@@ -79,16 +95,43 @@ async function signToken(userId, email) {
     .sign(getSecret());
 }
 
+/** Auth: session cookie OR Bearer / X-API-Key */
 async function getUserId(req) {
   const token = parseCookies(req).coffre_session;
-  if (!token) return null;
-  try {
-    const { payload } = await jwtVerify(token, getSecret());
-    const id = Number(payload.sub);
-    return Number.isFinite(id) ? id : null;
-  } catch {
-    return null;
+  if (token) {
+    try {
+      const { payload } = await jwtVerify(token, getSecret());
+      const id = Number(payload.sub);
+      if (Number.isFinite(id)) return id;
+    } catch {}
   }
+
+  const auth = req.headers.get("authorization") || "";
+  const xKey = req.headers.get("x-api-key") || "";
+  let rawKey = "";
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    rawKey = auth.slice(7).trim();
+  } else if (xKey) {
+    rawKey = xKey.trim();
+  }
+  if (!rawKey || !rawKey.startsWith("coffre_")) return null;
+
+  const prefix = rawKey.slice(0, 12);
+  const sql = getDb();
+  await ensureSchema(sql);
+  const rows = await sql`
+    SELECT id, owner_id, key_hash FROM api_keys
+    WHERE key_prefix = ${prefix}
+    LIMIT 20
+  `;
+  for (const row of rows) {
+    const ok = await bcrypt.compare(rawKey, row.key_hash);
+    if (ok) {
+      sql`UPDATE api_keys SET last_used_at = NOW() WHERE id = ${row.id}`.catch(() => {});
+      return row.owner_id;
+    }
+  }
+  return null;
 }
 
 function pathOf(req) {
@@ -96,6 +139,11 @@ function pathOf(req) {
   if (p.startsWith("/api/index")) p = p.slice("/api/index".length) || "/";
   else if (p.startsWith("/api")) p = p.slice("/api".length) || "/";
   return p;
+}
+
+function generateApiKey() {
+  const secret = randomBytes(24).toString("base64url");
+  return `coffre_${secret}`;
 }
 
 async function handle(req) {
@@ -109,7 +157,7 @@ async function handle(req) {
         headers: {
           "Access-Control-Allow-Origin": "*",
           "Access-Control-Allow-Methods": "GET,POST,PUT,DELETE,OPTIONS",
-          "Access-Control-Allow-Headers": "Content-Type",
+          "Access-Control-Allow-Headers": "Content-Type, Authorization, X-API-Key",
           "Access-Control-Allow-Credentials": "true",
         },
       });
@@ -122,6 +170,7 @@ async function handle(req) {
       return json({ ok: true, db: rows[0]?.ok === 1, ts: Date.now() });
     }
 
+    // ── AUTH ──
     if (method === "POST" && path === "/auth/register") {
       const body = await req.json();
       const email = String(body.email || "").trim().toLowerCase();
@@ -184,7 +233,90 @@ async function handle(req) {
       return json({ user: rows[0] || null });
     }
 
-    // FOLDERS
+    // ── API KEYS (session only for management) ──
+    if (path === "/keys" || path.startsWith("/keys/")) {
+      const sessionToken = parseCookies(req).coffre_session;
+      let sessionUserId = null;
+      if (sessionToken) {
+        try {
+          const { payload } = await jwtVerify(sessionToken, getSecret());
+          sessionUserId = Number(payload.sub);
+        } catch {}
+      }
+      if (!sessionUserId) return json({ error: "Connecte-toi pour gérer les clés API" }, 401);
+
+      const sql = getDb();
+      await ensureSchema(sql);
+
+      if (method === "GET" && path === "/keys") {
+        const rows = await sql`
+          SELECT id, name, key_prefix, created_at, last_used_at
+          FROM api_keys WHERE owner_id = ${sessionUserId}
+          ORDER BY created_at DESC
+        `;
+        return json({
+          keys: rows.map((k) => ({
+            id: k.id,
+            name: k.name,
+            prefix: k.key_prefix + "…",
+            created_at: k.created_at,
+            last_used_at: k.last_used_at,
+          })),
+        });
+      }
+
+      if (method === "POST" && path === "/keys") {
+        const body = await req.json().catch(() => ({}));
+        const name = String(body.name || "Clé API").slice(0, 255);
+        const rawKey = generateApiKey();
+        const prefix = rawKey.slice(0, 12);
+        const keyHash = await bcrypt.hash(rawKey, 10);
+        const rows = await sql`
+          INSERT INTO api_keys (owner_id, name, key_prefix, key_hash)
+          VALUES (${sessionUserId}, ${name}, ${prefix}, ${keyHash})
+          RETURNING id, name, key_prefix, created_at
+        `;
+        return json({
+          key: {
+            id: rows[0].id,
+            name: rows[0].name,
+            prefix: rows[0].key_prefix + "…",
+            created_at: rows[0].created_at,
+            secret: rawKey,
+          },
+        });
+      }
+
+      const keyMatch = path.match(/^\/keys\/(\d+)$/);
+      if (keyMatch && method === "DELETE") {
+        const id = Number(keyMatch[1]);
+        await sql`DELETE FROM api_keys WHERE id = ${id} AND owner_id = ${sessionUserId}`;
+        return json({ ok: true });
+      }
+
+      if (keyMatch && method === "PUT") {
+        const id = Number(keyMatch[1]);
+        const body = await req.json().catch(() => ({}));
+        const name = String(body.name || "Clé API").slice(0, 255);
+        const rows = await sql`
+          UPDATE api_keys SET name = ${name}
+          WHERE id = ${id} AND owner_id = ${sessionUserId}
+          RETURNING id, name, key_prefix, created_at, last_used_at
+        `;
+        if (!rows[0]) return json({ error: "Clé introuvable" }, 404);
+        return json({
+          key: {
+            id: rows[0].id,
+            name: rows[0].name,
+            prefix: rows[0].key_prefix + "…",
+            created_at: rows[0].created_at,
+            last_used_at: rows[0].last_used_at,
+          },
+        });
+      }
+    }
+
+    // ── FOLDERS ──
     if (method === "GET" && path === "/folders") {
       const userId = await getUserId(req);
       if (!userId) return json({ error: "Non authentifié" }, 401);
@@ -222,7 +354,12 @@ async function handle(req) {
       if (method === "PUT") {
         const body = await req.json();
         const name = String(body.name || "Dossier").slice(0, 255);
-        const parentId = body.parent_id !== undefined ? (body.parent_id == null ? null : Number(body.parent_id)) : undefined;
+        const parentId =
+          body.parent_id !== undefined
+            ? body.parent_id == null
+              ? null
+              : Number(body.parent_id)
+            : undefined;
         let rows;
         if (parentId !== undefined) {
           rows = await sql`
@@ -246,17 +383,31 @@ async function handle(req) {
       }
     }
 
-    // NOTES
+    // ── NOTES ──
     if (method === "GET" && path === "/notes") {
       const userId = await getUserId(req);
       if (!userId) return json({ error: "Non authentifié" }, 401);
       const sql = getDb();
       await ensureSchema(sql);
-      const rows = await sql`
-        SELECT id, folder_id, title, content, created_at, updated_at
-        FROM notes WHERE owner_id = ${userId}
-        ORDER BY updated_at DESC
-      `;
+      const url = new URL(req.url);
+      const q = url.searchParams.get("q");
+      let rows;
+      if (q && q.trim()) {
+        const like = `%${q.trim()}%`;
+        rows = await sql`
+          SELECT id, folder_id, title, content, created_at, updated_at
+          FROM notes WHERE owner_id = ${userId}
+          AND (title ILIKE ${like} OR content ILIKE ${like})
+          ORDER BY updated_at DESC
+          LIMIT 100
+        `;
+      } else {
+        rows = await sql`
+          SELECT id, folder_id, title, content, created_at, updated_at
+          FROM notes WHERE owner_id = ${userId}
+          ORDER BY updated_at DESC
+        `;
+      }
       return json({ notes: rows });
     }
 
@@ -283,6 +434,16 @@ async function handle(req) {
       const userId = await getUserId(req);
       if (!userId) return json({ error: "Non authentifié" }, 401);
       const sql = getDb();
+
+      if (method === "GET") {
+        const rows = await sql`
+          SELECT id, folder_id, title, content, created_at, updated_at
+          FROM notes WHERE id = ${id} AND owner_id = ${userId} LIMIT 1
+        `;
+        if (!rows[0]) return json({ error: "Note introuvable" }, 404);
+        return json({ note: rows[0] });
+      }
+
       if (method === "PUT") {
         const body = await req.json();
         const title = String(body.title || "Sans titre").slice(0, 512);
@@ -314,6 +475,38 @@ async function handle(req) {
         await sql`DELETE FROM notes WHERE id = ${id} AND owner_id = ${userId}`;
         return json({ ok: true });
       }
+    }
+
+    if (method === "GET" && path === "/notes/by-title") {
+      const userId = await getUserId(req);
+      if (!userId) return json({ error: "Non authentifié" }, 401);
+      const url = new URL(req.url);
+      const title = (url.searchParams.get("title") || "").trim();
+      if (!title) return json({ error: "Paramètre title requis" }, 400);
+      const sql = getDb();
+      await ensureSchema(sql);
+      const rows = await sql`
+        SELECT id, folder_id, title, content, created_at, updated_at
+        FROM notes WHERE owner_id = ${userId} AND LOWER(title) = LOWER(${title})
+        LIMIT 5
+      `;
+      return json({ notes: rows });
+    }
+
+    if (method === "GET" && path === "/vault/summary") {
+      const userId = await getUserId(req);
+      if (!userId) return json({ error: "Non authentifié" }, 401);
+      const sql = getDb();
+      await ensureSchema(sql);
+      const [folders, notes] = await Promise.all([
+        sql`SELECT id, parent_id, name FROM folders WHERE owner_id = ${userId} ORDER BY name`,
+        sql`SELECT id, folder_id, title, LEFT(content, 200) as preview, updated_at FROM notes WHERE owner_id = ${userId} ORDER BY updated_at DESC`,
+      ]);
+      return json({
+        folders,
+        notes,
+        counts: { folders: folders.length, notes: notes.length },
+      });
     }
 
     return json({ error: "Not Found", path, method }, 404);
